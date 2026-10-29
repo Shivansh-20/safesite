@@ -47,6 +47,7 @@ SERVER_START_TIME = time.time()
 TOTAL_ACTIVE_SECONDS = 0.0
 LAST_ACTIVE_START = time.time()
 camera = None
+latest_raw_frame = None
 
 def update_active_uptime(is_halting: bool):
     """Updates accumulated active uptime seconds."""
@@ -155,6 +156,10 @@ def generate_frames():
             cv2.putText(frame, "SAFESITE AI - CAMERA ACTIVE", (130, 240),
                         cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 240, 255), 2)
 
+        global latest_raw_frame
+        if success and frame is not None:
+            latest_raw_frame = frame.copy()
+
         # Process frame directly through vision engine with full helmet/vest analysis
         processed_frame, status_result = vision_engine.process_frame(frame)
 
@@ -222,6 +227,40 @@ def force_missing():
     """Presenter override: Instantly flags worker for missing gear (Hotkey 'M' or '1')."""
     vision_engine.force_missing()
     return {"success": True, "state": "ALL_MISSING", "message": "Worker flagged via Presenter Key"}
+
+@app.get("/api/dataset/stats")
+def dataset_stats():
+    """Returns sample counts in dataset/raw directories."""
+    raw_dir = os.path.join(BASE_DIR, "dataset", "raw")
+    counts = {}
+    for cat in ["helmet", "no_helmet", "background"]:
+        cat_path = os.path.join(raw_dir, cat)
+        if os.path.exists(cat_path):
+            counts[cat] = len([f for f in os.listdir(cat_path) if f.lower().endswith(('.jpg', '.jpeg', '.png'))])
+        else:
+            counts[cat] = 0
+    return {"success": True, "counts": counts}
+
+@app.post("/api/dataset/capture")
+def dataset_capture(payload: dict = Body(...)):
+    """Saves the current raw webcam frame directly into dataset/raw/{category}/."""
+    global latest_raw_frame
+    category = payload.get("category", "helmet")
+    if category not in ["helmet", "no_helmet", "background"]:
+        return JSONResponse(status_code=400, content={"error": "Invalid category. Must be helmet, no_helmet, or background."})
+
+    if latest_raw_frame is None:
+        return JSONResponse(status_code=503, content={"error": "No camera frame available yet."})
+
+    target_dir = os.path.join(BASE_DIR, "dataset", "raw", category)
+    os.makedirs(target_dir, exist_ok=True)
+    timestamp = int(time.time() * 1000)
+    filename = f"{category}_{timestamp}.jpg"
+    filepath = os.path.join(target_dir, filename)
+    cv2.imwrite(filepath, latest_raw_frame)
+
+    stats = dataset_stats()["counts"]
+    return {"success": True, "filename": filename, "category": category, "counts": stats}
 
 @app.get("/api/get_status")
 def get_status():

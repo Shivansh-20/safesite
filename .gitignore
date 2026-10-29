@@ -7,3 +7,14 @@ venv/
 .venv/
 .DS_Store
 Thumbs.db
+
+# Large intermediate training weights and generated splits (raw dataset and final ONNX model are tracked)
+runs/
+dataset/yolo/
+yolov8n.pt
+*.jpg.tmp
+person_head_test_*.jpg
+test_crop*.jpg
+head_check.jpg
+crop_check.jpg
+debug_live_frame.jpg

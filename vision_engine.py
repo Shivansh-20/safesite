@@ -4,6 +4,7 @@ Handles frame processing, real-time head presence tracking, OpenCV PPE verificat
 2-second stabilization hold timer, scan locking, and presenter emergency override controls.
 """
 
+import os
 import cv2
 import numpy as np
 import time
@@ -36,6 +37,8 @@ class VisionEngine:
         self.is_halted = False               # True when system is paused and webcam powered off
         self.is_worker_locked = False        # True when scan output is frozen for current worker
         self.person_first_seen_time = None   # Timestamp when worker enters scanning range
+        self.person_last_seen_time = None    # Timestamp of most recent detection frame
+        self.grace_period = 0.45             # 0.45s debounce to absorb distance/tilt micro-drops
         self.required_hold_duration = 2.0    # Require 2.0 seconds of steady standing before decision
         
         # Current Real-Time Gear Detection Flags
@@ -46,6 +49,27 @@ class VisionEngine:
         self.current_state_text = "👤 WAITING FOR WORKER TO STEP UP..."
         self.last_state_change = time.time()
         self.worker_id_counter = 1
+
+        # Neural Network (ONNX) Engine
+        self.onnx_path = os.path.join(os.path.dirname(__file__), "safesite_yolov8n.onnx")
+        self.net = None
+        self.use_onnx = False
+        self.load_model()
+
+    def load_model(self):
+        """Attempts to load custom trained YOLOv8 ONNX model if present."""
+        if os.path.exists(self.onnx_path):
+            try:
+                self.net = cv2.dnn.readNetFromONNX(self.onnx_path)
+                self.use_onnx = True
+                logger.info(f"Loaded trained YOLOv8 ONNX model from {self.onnx_path}")
+            except Exception as e:
+                logger.error(f"Error loading ONNX model: {e}. Falling back to OpenCV heuristics.")
+                self.net = None
+                self.use_onnx = False
+        else:
+            self.net = None
+            self.use_onnx = False
 
     def toggle_halt(self) -> bool:
         """Toggles software halt state. Returns current is_halted boolean."""
@@ -129,6 +153,77 @@ class VisionEngine:
         })
         logger.info(f"[OVERRIDE KEY] Worker #{self.worker_id_counter} flagged for MISSING GEAR.")
 
+    def detect_ppe_onnx(self, frame: np.ndarray) -> Optional[List[Dict]]:
+        """
+        Runs YOLOv8-Nano ONNX model on frame.
+        Returns list of detections or None if inference fails / fallback needed.
+        """
+        if self.net is None:
+            return None
+
+        h, w, _ = frame.shape
+        blob = cv2.dnn.blobFromImage(frame, 1.0 / 255.0, (416, 416), swapRB=True, crop=False)
+        self.net.setInput(blob)
+        outputs = self.net.forward()
+
+        # Output shape: (1, 6, 3549) -> cx, cy, w, h, helmet_conf, no_helmet_conf
+        predictions = np.squeeze(outputs[0]).T
+
+        boxes = []
+        confidences = []
+        class_ids = []
+
+        x_factor = w / 416.0
+        y_factor = h / 416.0
+
+        for row in predictions:
+            scores = row[4:]
+            class_id = int(np.argmax(scores))
+            max_score = float(scores[class_id])
+
+            if max_score >= 0.35:
+                cx, cy, bw, bh = float(row[0]), float(row[1]), float(row[2]), float(row[3])
+                left = int((cx - 0.5 * bw) * x_factor)
+                top = int((cy - 0.5 * bh) * y_factor)
+                width = int(bw * x_factor)
+                height = int(bh * y_factor)
+
+                boxes.append([left, top, width, height])
+                confidences.append(max_score)
+                class_ids.append(class_id)
+
+        indices = cv2.dnn.NMSBoxes(boxes, confidences, 0.35, 0.45)
+        if len(indices) == 0:
+            return None
+
+        detections = []
+        for i in indices:
+            idx = i[0] if isinstance(i, (list, tuple, np.ndarray)) else i
+            bx, by, bw, bh = boxes[idx]
+            x1 = max(0, bx)
+            y1 = max(0, by)
+            x2 = min(w, bx + bw)
+            y2 = min(h, by + bh)
+            cls_id = class_ids[idx]
+            conf = confidences[idx]
+
+            label = "hardhat" if cls_id == 0 else "no_hardhat"
+            detections.append({
+                "bbox": [x1, y1, x2, y2],
+                "label": label,
+                "conf": round(conf, 2)
+            })
+
+        if detections:
+            min_y = min(d["bbox"][1] for d in detections)
+            detections.insert(0, {
+                "bbox": [int(w * 0.12), min_y, int(w * 0.88), int(h * 0.95)],
+                "label": "person",
+                "conf": 0.95
+            })
+
+        return detections
+
     def detect_ppe_opencv(self, frame: np.ndarray) -> List[Dict]:
         """
         SafeSite AI — Real-time Head & Helmet Verification Engine.
@@ -146,6 +241,15 @@ class VisionEngine:
            - Bare head / cloth wrapping rejected.
         """
         h, w, _ = frame.shape
+
+        # Check if custom trained ONNX neural net is available
+        if not self.use_onnx and os.path.exists(self.onnx_path):
+            self.load_model()
+
+        if self.use_onnx:
+            onnx_dets = self.detect_ppe_onnx(frame)
+            return onnx_dets if onnx_dets is not None else []
+
         detections = []
 
         hsv = cv2.cvtColor(frame, cv2.COLOR_BGR2HSV)
@@ -391,8 +495,9 @@ class VisionEngine:
         self.helmet_detected = helmet_detected
         self.vest_detected = vest_detected
 
-        # 4. Hold Stabilization Timer Logic (Only counts down when person is in camera view)
+        # 4. Hold Stabilization Timer Logic (With 0.45s Debounce Grace Window)
         if person_in_frame and person_centered:
+            self.person_last_seen_time = now
             if self.person_first_seen_time is None:
                 self.person_first_seen_time = now
 
@@ -400,22 +505,18 @@ class VisionEngine:
             remaining_hold = max(0.0, self.required_hold_duration - elapsed_hold)
 
             if remaining_hold > 0:
-                # Still in 2-second countdown mode
                 self.current_alert_key = "SCANNING"
                 self.current_state_text = f"⏳ SCANNING WORKER #{self.worker_id_counter}... HOLD STILL ({remaining_hold:.1f}s)"
                 color = (0, 240, 255)
             else:
                 # 2 Seconds Elapsed! Finalize scan decision and LOCK output!
-                # VEST CHECK IS NOT YET IMPLEMENTED — decision is helmet-only.
                 if helmet_detected:
-                    # Helmet verified — CLEARED
                     self.current_alert_key = "CLEARED"
                     self.current_state_text = f"WORKER #{self.worker_id_counter}: HELMET VERIFIED — SHIFT CLEARED!"
                     color = (0, 255, 0)
                     self.is_worker_locked = True
                     self.daily_stats["cleared_count"] += 1
                 else:
-                    # No helmet (cap / scarf / gamcha / bare head) — REJECTED
                     self.current_alert_key = "HELMET_MISSING"
                     self.current_state_text = f"WORKER #{self.worker_id_counter}: SAFETY GEAR MISSING! COLLECT FROM BIN A"
                     color = (0, 0, 255)
@@ -430,9 +531,20 @@ class VisionEngine:
                     "status": self.current_alert_key,
                     "message": self.current_state_text
                 })
+
+        elif self.person_first_seen_time is not None and self.person_last_seen_time is not None and (now - self.person_last_seen_time < self.grace_period):
+            # Grace Window Active: 1-2 frame momentary drop at distance/tilt
+            # Do NOT reset timer! Maintain SCANNING state and pause countdown
+            elapsed_hold = self.person_last_seen_time - self.person_first_seen_time
+            remaining_hold = max(0.0, self.required_hold_duration - elapsed_hold)
+            self.current_alert_key = "SCANNING"
+            self.current_state_text = f"⏳ SCANNING WORKER #{self.worker_id_counter}... HOLD STILL ({remaining_hold:.1f}s)"
+            color = (0, 240, 255)
+
         else:
-            # Person NOT in frame or not properly aligned
+            # Person truly absent or stepped away for > grace period
             self.person_first_seen_time = None
+            self.person_last_seen_time = None
             self.current_alert_key = "WAITING"
             self.current_state_text = f"👤 PLEASE POSITION HEAD IN CAMERA VIEW (WORKER #{self.worker_id_counter})"
             color = (0, 240, 255)

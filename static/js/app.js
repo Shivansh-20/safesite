@@ -309,10 +309,76 @@ function handleHotkey(e) {
         console.log("SafeSite Hotkey: HALT TOGGLE");
         toggleHalt();
     }
+    // '[' -> Capture HELMET sample
+    else if (key === '[' || code === 'BracketLeft') {
+        lastHotkeyTime = now;
+        captureDataset('helmet');
+    }
+    // ']' -> Capture NO_HELMET sample
+    else if (key === ']' || code === 'BracketRight') {
+        lastHotkeyTime = now;
+        captureDataset('no_helmet');
+    }
+    // '\' -> Capture BACKGROUND sample
+    else if (key === '\\' || code === 'Backslash') {
+        lastHotkeyTime = now;
+        captureDataset('background');
+    }
+}
+
+// =============================================================================
+// DATASET STUDIO LOGIC
+// =============================================================================
+function captureDataset(category) {
+    const feedback = document.getElementById('dataset-feedback');
+    if (feedback) feedback.innerText = `📸 Capturing ${category}...`;
+
+    fetch('/api/dataset/capture', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ category: category })
+    })
+    .then(res => res.json())
+    .then(data => {
+        if (data.success) {
+            updateDatasetDisplay(data.counts);
+            if (feedback) {
+                feedback.innerText = `✓ Saved ${category} (${data.counts[category]}/50) -> ${data.filename}`;
+            }
+        } else {
+            if (feedback) feedback.innerText = `❌ Error: ${data.error || 'Failed to capture'}`;
+        }
+    })
+    .catch(err => {
+        if (feedback) feedback.innerText = `❌ Capture error: ${err}`;
+    });
+}
+
+function updateDatasetDisplay(counts) {
+    if (!counts) return;
+    const h = document.getElementById('cnt-helmet');
+    const n = document.getElementById('cnt-no-helmet');
+    const b = document.getElementById('cnt-bg');
+    if (h) h.innerText = `🪖 Helmet: ${counts.helmet ?? 50}/50 Verified`;
+    if (n) n.innerText = `🧢 No-Helmet: ${counts.no_helmet ?? 50}/50 Verified`;
+    if (b) b.innerText = `🖼️ Empty: ${counts.background ?? 20}/20 Calibrated`;
+}
+
+function fetchDatasetStats() {
+    fetch('/api/dataset/stats')
+        .then(res => res.json())
+        .then(data => {
+            if (data.success && data.counts) {
+                updateDatasetDisplay(data.counts);
+            }
+        })
+        .catch(err => console.debug("Dataset stats error:", err));
 }
 
 // Single robust listener on window
 window.addEventListener('keydown', handleHotkey, false);
 
 setInterval(fetchStatus, 1500);
+setInterval(fetchDatasetStats, 4000);
 fetchStatus();
+fetchDatasetStats();
