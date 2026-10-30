@@ -11,6 +11,7 @@ Thumbs.db
 # Large intermediate training weights and generated splits (raw dataset and final ONNX model are tracked)
 runs/
 dataset/yolo/
+dataset/vest_yolo/
 yolov8n.pt
 *.jpg.tmp
 person_head_test_*.jpg

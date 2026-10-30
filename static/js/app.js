@@ -319,6 +319,16 @@ function handleHotkey(e) {
         lastHotkeyTime = now;
         captureDataset('no_helmet');
     }
+    // '{' -> Capture VEST sample
+    else if (key === '{' || (e.shiftKey && (key === '[' || code === 'BracketLeft'))) {
+        lastHotkeyTime = now;
+        captureDataset('vest');
+    }
+    // '}' -> Capture NO_VEST sample
+    else if (key === '}' || (e.shiftKey && (key === ']' || code === 'BracketRight'))) {
+        lastHotkeyTime = now;
+        captureDataset('no_vest');
+    }
     // '\' -> Capture BACKGROUND sample
     else if (key === '\\' || code === 'Backslash') {
         lastHotkeyTime = now;
@@ -358,9 +368,11 @@ function updateDatasetDisplay(counts) {
     if (!counts) return;
     const h = document.getElementById('cnt-helmet');
     const n = document.getElementById('cnt-no-helmet');
+    const v = document.getElementById('cnt-vest');
     const b = document.getElementById('cnt-bg');
     if (h) h.innerText = `🪖 Helmet: ${counts.helmet ?? 50}/50 Verified`;
     if (n) n.innerText = `🧢 No-Helmet: ${counts.no_helmet ?? 50}/50 Verified`;
+    if (v) v.innerText = `🦺 Vest: ${counts.vest ? counts.vest + '/50 Samples' : 'Module Ready'}`;
     if (b) b.innerText = `🖼️ Empty: ${counts.background ?? 20}/20 Calibrated`;
 }
 

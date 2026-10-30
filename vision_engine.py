@@ -50,26 +50,42 @@ class VisionEngine:
         self.last_state_change = time.time()
         self.worker_id_counter = 1
 
-        # Neural Network (ONNX) Engine
+        # Neural Network (ONNX) Engines
         self.onnx_path = os.path.join(os.path.dirname(__file__), "safesite_yolov8n.onnx")
+        self.vest_onnx_path = os.path.join(os.path.dirname(__file__), "safesite_vest_yolov8n.onnx")
         self.net = None
+        self.vest_net = None
         self.use_onnx = False
+        self.use_vest_onnx = False
         self.load_model()
 
     def load_model(self):
-        """Attempts to load custom trained YOLOv8 ONNX model if present."""
+        """Attempts to load custom trained YOLOv8 ONNX models (Helmet & Vest) if present."""
         if os.path.exists(self.onnx_path):
             try:
                 self.net = cv2.dnn.readNetFromONNX(self.onnx_path)
                 self.use_onnx = True
-                logger.info(f"Loaded trained YOLOv8 ONNX model from {self.onnx_path}")
+                logger.info(f"Loaded trained YOLOv8 ONNX Helmet model from {self.onnx_path}")
             except Exception as e:
-                logger.error(f"Error loading ONNX model: {e}. Falling back to OpenCV heuristics.")
+                logger.error(f"Error loading ONNX Helmet model: {e}. Falling back to OpenCV heuristics.")
                 self.net = None
                 self.use_onnx = False
         else:
             self.net = None
             self.use_onnx = False
+
+        if os.path.exists(self.vest_onnx_path):
+            try:
+                self.vest_net = cv2.dnn.readNetFromONNX(self.vest_onnx_path)
+                self.use_vest_onnx = True
+                logger.info(f"Loaded trained YOLOv8 ONNX Vest model from {self.vest_onnx_path}")
+            except Exception as e:
+                logger.warning(f"Vest ONNX load error: {e}. Using high-vis colorimetric engine.")
+                self.vest_net = None
+                self.use_vest_onnx = False
+        else:
+            self.vest_net = None
+            self.use_vest_onnx = False
 
     def toggle_halt(self) -> bool:
         """Toggles software halt state. Returns current is_halted boolean."""
@@ -394,6 +410,71 @@ class VisionEngine:
 
         return detections
 
+    def detect_vest(self, frame: np.ndarray, head_bbox: List[int]) -> Tuple[bool, float, List[int]]:
+        """
+        Dynamically extracts and evaluates the upper torso for High-Visibility Safety Vest.
+        Returns: (is_vest: bool, confidence: float, torso_bbox: [x1, y1, x2, y2])
+        """
+        h, w, _ = frame.shape
+        hx1, hy1, hx2, hy2 = head_bbox
+        hw = max(20, hx2 - hx1)
+        hcx = (hx1 + hx2) // 2
+
+        # Project Torso Region of Interest (Chest & Shoulders directly below head)
+        torso_w = int(hw * 1.85)
+        tx1 = max(0, int(hcx - torso_w // 2))
+        tx2 = min(w, int(hcx + torso_w // 2))
+        ty1 = min(h - 20, int(hy2 + hw * 0.12))
+        ty2 = min(h, int(ty1 + hw * 1.5))
+        torso_box = [tx1, ty1, tx2, ty2]
+
+        crop = frame[ty1:ty2, tx1:tx2]
+        if crop.size == 0 or crop.shape[0] < 20 or crop.shape[1] < 20:
+            return False, 0.0, torso_box
+
+        # If dedicated ONNX Vest model is present, run it!
+        if self.use_vest_onnx and self.vest_net is not None:
+            try:
+                blob = cv2.dnn.blobFromImage(crop, 1.0 / 255.0, (224, 224), swapRB=True, crop=False)
+                self.vest_net.setInput(blob)
+                out = self.vest_net.forward()
+                scores = np.squeeze(out)
+                if scores.ndim == 1 and len(scores) >= 2:
+                    conf = float(scores[0])
+                    return conf > 0.50, round(conf, 2), torso_box
+            except Exception as e:
+                logger.debug(f"Vest ONNX inference exception: {e}")
+
+        # High-Precision Colorimetric & Retro-Reflective Strip Engine
+        hsv = cv2.cvtColor(crop, cv2.COLOR_BGR2HSV)
+        crop_total = max(1, crop.shape[0] * crop.shape[1])
+
+        # High-Vis Fluorescent Lime/Neon Yellow (EN ISO 20471 Class 2/3)
+        lime_mask = cv2.inRange(hsv, np.array([25, 80, 95]), np.array([45, 255, 255]))
+        r_lime = cv2.countNonZero(lime_mask) / crop_total
+
+        # High-Vis Fluorescent Safety Orange
+        orange_mask = cv2.inRange(hsv, np.array([7, 110, 95]), np.array([20, 255, 255]))
+        r_orange = cv2.countNonZero(orange_mask) / crop_total
+
+        # Retro-reflective silver strips (silver banding has high value V>=180 and low saturation S<=50)
+        silver_mask = cv2.inRange(hsv, np.array([0, 0, 180]), np.array([180, 50, 255]))
+        r_silver = cv2.countNonZero(silver_mask) / crop_total
+
+        total_highvis = r_lime + r_orange
+
+        # Strict high-vis vest qualification:
+        # 1. Fluorescent lime or orange coverage >= 22% with silver reflective tape >= 1.5%
+        # 2. Or dominant fluorescent high-vis fabric >= 32% across the chest
+        if (total_highvis >= 0.22 and r_silver >= 0.015):
+            conf = round(min(0.98, 0.75 + total_highvis + r_silver * 2), 2)
+            return True, conf, torso_box
+        elif total_highvis >= 0.32:
+            conf = round(min(0.96, 0.70 + total_highvis), 2)
+            return True, conf, torso_box
+
+        return False, 0.90, torso_box
+
     def process_frame(self, frame: np.ndarray, detections: Optional[List[Dict]] = None) -> Tuple[np.ndarray, Dict]:
         """
         Main Video Frame Pipeline:
@@ -450,46 +531,77 @@ class VisionEngine:
                 "stats": self.daily_stats
             }
 
-        # 3. Active Frame Evaluation
+        # 3. Active Frame Evaluation: Primary Turnstile Worker vs Queued/Background People
         person_in_frame = False
         helmet_detected = False
         vest_detected = False
         person_centered = False
 
-        for det in detections:
-            bbox = det.get("bbox", [0, 0, 0, 0])
-            label = det.get("label", "person")
-            conf = det.get("conf", 0.9)
-            x1, y1, x2, y2 = bbox
+        # Filter candidate heads in interactive scanning frame
+        head_candidates = [d for d in detections if d.get("label") in ["hardhat", "helmet", "no_hardhat", "no_helmet"]]
 
-            center_x = int((x1 + x2) / 2)
+        primary_head = None
+        secondary_heads = []
 
-            if label == "person":
-                person_in_frame = True
-                if (w * 0.15) <= center_x <= (w * 0.85):
-                    person_centered = True
+        if head_candidates:
+            # Score each candidate by size (depth/proximity) and horizontal center alignment
+            def rank_head(d):
+                bx1, by1, bx2, by2 = d["bbox"]
+                bw = max(1, bx2 - bx1)
+                bh = max(1, by2 - by1)
+                area = bw * bh
+                cx = (bx1 + bx2) / 2.0
+                dist_from_center = abs(cx - (w / 2.0))
+                center_factor = max(0.25, 1.0 - (dist_from_center / (w * 0.45)))
+                depth_factor = by2 / float(h)
+                return area * center_factor * (1.0 + depth_factor)
 
-            if label in ["hardhat", "helmet"]:
-                helmet_detected = True
-                cv2.rectangle(frame, (x1, y1), (x2, y2), (0, 255, 0), 2)
-                cv2.putText(frame, "HELMET (PASS)", (x1, max(y1 - 10, 20)),
-                            cv2.FONT_HERSHEY_SIMPLEX, 0.55, (0, 255, 0), 2)
+            ranked = sorted(head_candidates, key=rank_head, reverse=True)
+            primary_head = ranked[0]
+            secondary_heads = ranked[1:]
 
-            elif label == "vest":
-                vest_detected = True
-                cv2.rectangle(frame, (x1, y1), (x2, y2), (0, 255, 0), 2)
-                cv2.putText(frame, "SAFETY VEST (PASS)", (x1, max(y1 - 10, 20)),
-                            cv2.FONT_HERSHEY_SIMPLEX, 0.55, (0, 255, 0), 2)
+            # Primary worker head bounding box
+            hx1, hy1, hx2, hy2 = primary_head["bbox"]
+            hcx = (hx1 + hx2) // 2
 
-            elif label in ["no_hardhat", "no_helmet"]:
-                cv2.rectangle(frame, (x1, y1), (x2, y2), (0, 0, 255), 2)
-                cv2.putText(frame, "NO HELMET / CAP REJECTED", (x1, max(y1 - 10, 20)),
-                            cv2.FONT_HERSHEY_SIMPLEX, 0.55, (0, 0, 255), 2)
+            person_in_frame = True
+            if (w * 0.16) <= hcx <= (w * 0.84):
+                person_centered = True
 
-            elif label == "no_vest":
-                cv2.rectangle(frame, (x1, y1), (x2, y2), (0, 0, 255), 2)
-                cv2.putText(frame, "NO SAFETY VEST", (x1, max(y1 - 10, 20)),
-                            cv2.FONT_HERSHEY_SIMPLEX, 0.55, (0, 0, 255), 2)
+            # Evaluate Primary Worker's Helmet
+            is_helmet = (primary_head["label"] in ["hardhat", "helmet"])
+            helmet_detected = is_helmet
+
+            # Evaluate Primary Worker's Upper Torso for High-Vis Vest
+            is_vest, vest_conf, torso_box = self.detect_vest(frame, primary_head["bbox"])
+            vest_detected = is_vest
+
+            # Draw Primary Head Bounding Box & Label
+            h_color = (0, 255, 0) if is_helmet else (0, 0, 255)
+            h_text = "HELMET (PASS)" if is_helmet else "NO HELMET / CAP REJECTED"
+            cv2.rectangle(frame, (hx1, hy1), (hx2, hy2), h_color, 2)
+            cv2.putText(frame, h_text, (hx1, max(hy1 - 10, 20)),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.55, h_color, 2)
+
+            # Draw Primary Upper Torso (Vest) Bounding Box & Label
+            tx1, ty1, tx2, ty2 = torso_box
+            v_color = (0, 255, 0) if is_vest else (0, 0, 255)
+            v_text = f"SAFETY VEST (PASS {int(vest_conf*100)}%)" if is_vest else "NO SAFETY VEST"
+            cv2.rectangle(frame, (tx1, ty1), (tx2, ty2), v_color, 2)
+            cv2.putText(frame, v_text, (tx1, max(ty1 - 10, 20)),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.55, v_color, 2)
+
+            # Render Secondary Background People (Dotted/subtle gray box - Queued / Passing)
+            for sec in secondary_heads:
+                sx1, sy1, sx2, sy2 = sec["bbox"]
+                s_lbl = "QUEUED (HELMET)" if sec["label"] in ["hardhat", "helmet"] else "QUEUED (NO HELMET)"
+                cv2.rectangle(frame, (sx1, sy1), (sx2, sy2), (160, 160, 170), 1)
+                cv2.putText(frame, s_lbl, (sx1, max(sy1 - 6, 15)),
+                            cv2.FONT_HERSHEY_SIMPLEX, 0.45, (160, 160, 170), 1)
+
+        elif any(d.get("label") == "person" for d in detections):
+            person_in_frame = True
+            person_centered = False
 
         # Store live detection states
         self.helmet_detected = helmet_detected
@@ -509,20 +621,34 @@ class VisionEngine:
                 self.current_state_text = f"⏳ SCANNING WORKER #{self.worker_id_counter}... HOLD STILL ({remaining_hold:.1f}s)"
                 color = (0, 240, 255)
             else:
-                # 2 Seconds Elapsed! Finalize scan decision and LOCK output!
-                if helmet_detected:
+                # 2 Seconds Elapsed! Finalize scan decision and LOCK output with strict AND logic!
+                if helmet_detected and vest_detected:
                     self.current_alert_key = "CLEARED"
-                    self.current_state_text = f"WORKER #{self.worker_id_counter}: HELMET VERIFIED — SHIFT CLEARED!"
+                    self.current_state_text = f"🟢 WORKER #{self.worker_id_counter}: HELMET & VEST VERIFIED — SHIFT CLEARED!"
                     color = (0, 255, 0)
                     self.is_worker_locked = True
                     self.daily_stats["cleared_count"] += 1
-                else:
+                elif helmet_detected and not vest_detected:
+                    self.current_alert_key = "VEST_MISSING"
+                    self.current_state_text = f"🟠 WORKER #{self.worker_id_counter}: HELMET VERIFIED, BUT VEST MISSING! COLLECT FROM BIN A"
+                    color = (0, 165, 255)
+                    self.is_worker_locked = True
+                    self.daily_stats["violations_count"] += 1
+                    self.daily_stats["spare_ppe_issued"] += 1
+                elif not helmet_detected and vest_detected:
                     self.current_alert_key = "HELMET_MISSING"
-                    self.current_state_text = f"WORKER #{self.worker_id_counter}: SAFETY GEAR MISSING! COLLECT FROM BIN A"
+                    self.current_state_text = f"🔴 WORKER #{self.worker_id_counter}: VEST VERIFIED, BUT HELMET MISSING! COLLECT FROM BIN A"
                     color = (0, 0, 255)
                     self.is_worker_locked = True
                     self.daily_stats["violations_count"] += 1
                     self.daily_stats["spare_ppe_issued"] += 1
+                else:
+                    self.current_alert_key = "ALL_MISSING"
+                    self.current_state_text = f"🔴 WORKER #{self.worker_id_counter}: HELMET & VEST MISSING! COLLECT FROM BIN A"
+                    color = (0, 0, 255)
+                    self.is_worker_locked = True
+                    self.daily_stats["violations_count"] += 1
+                    self.daily_stats["spare_ppe_issued"] += 2
 
                 self.daily_stats["total_scans"] += 1
                 self.daily_stats["logs"].append({

@@ -230,10 +230,10 @@ def force_missing():
 
 @app.get("/api/dataset/stats")
 def dataset_stats():
-    """Returns sample counts in dataset/raw directories."""
+    """Returns sample counts in dataset/raw directories (helmet, no_helmet, vest, no_vest, background)."""
     raw_dir = os.path.join(BASE_DIR, "dataset", "raw")
     counts = {}
-    for cat in ["helmet", "no_helmet", "background"]:
+    for cat in ["helmet", "no_helmet", "vest", "no_vest", "background"]:
         cat_path = os.path.join(raw_dir, cat)
         if os.path.exists(cat_path):
             counts[cat] = len([f for f in os.listdir(cat_path) if f.lower().endswith(('.jpg', '.jpeg', '.png'))])
@@ -246,8 +246,9 @@ def dataset_capture(payload: dict = Body(...)):
     """Saves the current raw webcam frame directly into dataset/raw/{category}/."""
     global latest_raw_frame
     category = payload.get("category", "helmet")
-    if category not in ["helmet", "no_helmet", "background"]:
-        return JSONResponse(status_code=400, content={"error": "Invalid category. Must be helmet, no_helmet, or background."})
+    valid_categories = ["helmet", "no_helmet", "vest", "no_vest", "background"]
+    if category not in valid_categories:
+        return JSONResponse(status_code=400, content={"error": f"Invalid category. Must be one of {valid_categories}."})
 
     if latest_raw_frame is None:
         return JSONResponse(status_code=503, content={"error": "No camera frame available yet."})

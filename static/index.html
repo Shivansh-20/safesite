@@ -147,12 +147,15 @@
                 <div class="dataset-counts">
                     <span class="count-pill green" id="cnt-helmet">🪖 Helmet: 50/50 Verified</span>
                     <span class="count-pill red" id="cnt-no-helmet">🧢 No-Helmet: 50/50 Verified</span>
+                    <span class="count-pill amber" id="cnt-vest">🦺 Vest: Module Ready</span>
                     <span class="count-pill blue" id="cnt-bg">🖼️ Empty: 20/20 Calibrated</span>
                 </div>
                 <div class="dataset-actions">
-                    <button class="btn btn-dataset" onclick="captureDataset('helmet')" title="Hotkey: [">📸 +Helmet Sample</button>
-                    <button class="btn btn-dataset" onclick="captureDataset('no_helmet')" title="Hotkey: ]">📸 +No-Helmet Sample</button>
-                    <button class="btn btn-dataset" onclick="captureDataset('background')" title="Hotkey: \">📸 +Empty Sample</button>
+                    <button class="btn btn-dataset" onclick="captureDataset('helmet')" title="Hotkey: [">📸 +Helmet</button>
+                    <button class="btn btn-dataset" onclick="captureDataset('no_helmet')" title="Hotkey: ]">📸 +No-Helmet</button>
+                    <button class="btn btn-dataset" onclick="captureDataset('vest')" title="Hotkey: {">🦺 +Vest</button>
+                    <button class="btn btn-dataset" onclick="captureDataset('no_vest')" title="Hotkey: }">👔 +No-Vest</button>
+                    <button class="btn btn-dataset" onclick="captureDataset('background')" title="Hotkey: \">📸 +Empty</button>
                 </div>
                 <div class="dataset-feedback" id="dataset-feedback">⚡ Real-time ONNX CPU inference active @ 30 FPS.</div>
             </div>
