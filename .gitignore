@@ -19,3 +19,5 @@ test_crop*.jpg
 head_check.jpg
 crop_check.jpg
 debug_live_frame.jpg
+*.db
+hazard_zone_module.py

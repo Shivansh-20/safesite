@@ -1,4 +1,5 @@
 let isHalted = false;
+let isAudioMuted = false;
 let lastAlertKey = '';
 let currentPlaylist = [];
 let currentPlaylistIndex = 0;
@@ -90,7 +91,28 @@ function showPamphlet() {
     document.getElementById('btn-pamphlet').classList.add('active');
 }
 
+function toggleAudioMute() {
+    isAudioMuted = !isAudioMuted;
+    const btn = document.getElementById('btn-mute');
+    if (isAudioMuted) {
+        audioPlayer.pause();
+        audioPlayer.currentTime = 0;
+        currentPlaylist = [];
+        currentPlaylistIndex = 0;
+        if (btn) {
+            btn.innerText = "🔇 Audio: MUTED";
+            btn.classList.add('active');
+        }
+    } else {
+        if (btn) {
+            btn.innerText = "🔊 Audio: ON";
+            btn.classList.remove('active');
+        }
+    }
+}
+
 function playNextInPlaylist() {
+    if (isAudioMuted) return;
     if (currentPlaylistIndex < currentPlaylist.length) {
         const item = currentPlaylist[currentPlaylistIndex];
         const scriptText = document.getElementById('script-text');
@@ -178,7 +200,7 @@ function fetchStatus() {
             }
 
             // Sequential 3-Language Audio Loop
-            if (data.alert_key !== lastAlertKey && data.playlist && data.playlist.length > 0 && !data.is_halted) {
+            if (!isAudioMuted && data.alert_key !== lastAlertKey && data.playlist && data.playlist.length > 0 && !data.is_halted) {
                 lastAlertKey = data.alert_key;
                 currentPlaylist = data.playlist;
                 currentPlaylistIndex = 0;
@@ -387,10 +409,44 @@ function fetchDatasetStats() {
         .catch(err => console.debug("Dataset stats error:", err));
 }
 
+function copyWhatsAppSummary() {
+    const btn = document.getElementById('btn-copy-summary');
+    fetch('/api/summary')
+        .then(res => res.json())
+        .then(data => {
+            if (data.summary) {
+                navigator.clipboard.writeText(data.summary).then(() => {
+                    if (btn) {
+                        const orig = btn.innerText;
+                        btn.innerText = '✅ Copied! Ready to paste in WhatsApp';
+                        setTimeout(() => { btn.innerText = orig; }, 2200);
+                    }
+                });
+            }
+        })
+        .catch(err => console.error("Summary copy error:", err));
+}
+
+function resetShiftData() {
+    const siteName = prompt("Reset today's logs for a fresh shift or new site.\nEnter Site / Gate Name:", "Main Gate");
+    if (siteName === null) return;
+
+    fetch('/api/reset_stats', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ site_name: siteName.trim() || "Main Gate" })
+    })
+        .then(res => res.json())
+        .then(() => {
+            lastAlertKey = '';
+            if (isPamphletOpen) hidePamphlet();
+            fetchStatus();
+        })
+        .catch(err => console.error("Reset shift error:", err));
+}
+
 // Single robust listener on window
 window.addEventListener('keydown', handleHotkey, false);
 
 setInterval(fetchStatus, 1500);
-setInterval(fetchDatasetStats, 4000);
 fetchStatus();
-fetchDatasetStats();

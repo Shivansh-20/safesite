@@ -46,6 +46,7 @@ app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
 SERVER_START_TIME = time.time()
 TOTAL_ACTIVE_SECONDS = 0.0
 LAST_ACTIVE_START = time.time()
+SITE_NAME = "Main Gate"
 camera = None
 latest_raw_frame = None
 
@@ -216,6 +217,17 @@ def next_worker():
     vision_engine.next_worker()
     return {"success": True, "worker_id": vision_engine.worker_id_counter}
 
+
+@app.post("/api/reset_stats")
+def reset_stats(payload: dict = Body(default={})):
+    """Clears today's persisted stats/logs and optionally updates the active site name."""
+    global SITE_NAME
+    new_site = (payload or {}).get("site_name")
+    if isinstance(new_site, str) and new_site.strip():
+        SITE_NAME = new_site.strip()
+    vision_engine.reset_shift()
+    return {"success": True, "site_name": SITE_NAME, "message": "Shift data reset."}
+
 @app.post("/api/force_clear")
 def force_clear():
     """Presenter override: Instantly clears the worker for shift (Hotkey 'C' or '2')."""
@@ -287,6 +299,33 @@ def get_status():
         "vest_detected": vision_engine.vest_detected
     }
 
+def build_whatsapp_summary(stats: dict, uptime: str) -> str:
+    """Builds a concise, copy-ready daily safety summary (no links or worker names)."""
+    total = stats["total_scans"]
+    cleared = stats["cleared_count"]
+    flagged = stats["violations_count"]
+    spare_issued = stats["spare_ppe_issued"]
+    safety_score = int((cleared / max(total, 1)) * 100) if total > 0 else 100
+    date_str = time.strftime("%Y-%m-%d")
+
+    return (
+        f"🏗️ SafeSite AI — Daily Summary ({date_str})\n"
+        f"📍 Site: {SITE_NAME} | ⏱️ Uptime: {uptime}\n"
+        f"• Workers Detected: {total}\n"
+        f"• Passed (Cleared): {cleared}\n"
+        f"• Flagged (Missing PPE): {flagged}\n"
+        f"• Spare PPE Issued: {spare_issued}\n"
+        f"• Safety Score: {safety_score}%"
+    )
+
+
+@app.get("/api/summary")
+def get_summary():
+    """Returns a concise, copy-ready daily summary for WhatsApp/SMS sharing."""
+    summary_text = build_whatsapp_summary(vision_engine.daily_stats, get_formatted_uptime())
+    return {"success": True, "summary": summary_text}
+
+
 @app.get("/api/generate_report")
 def generate_report():
     """Generates a complete contractor daily compliance report with uptime and audit logs."""
@@ -297,6 +336,7 @@ def generate_report():
     spare_issued = stats["spare_ppe_issued"]
     safety_score = int((cleared / max(total, 1)) * 100) if total > 0 else 100
     uptime = get_formatted_uptime()
+    summary_text = build_whatsapp_summary(stats, uptime)
 
     report_html = f"""
     <!DOCTYPE html>
@@ -341,7 +381,7 @@ def generate_report():
             <div class="meta-bar">
                 <span>📅 Date: {time.strftime('%Y-%m-%d')}</span>
                 <span>⏱️ Software Uptime: {uptime}</span>
-                <span>📍 Location: Builder Site #4</span>
+                <span>📍 Location: {SITE_NAME}</span>
             </div>
 
             <div class="score-card">
@@ -383,8 +423,24 @@ def generate_report():
                 </tbody>
             </table>
 
-            <button class="print-btn" onclick="window.print()">🖨️ Print / Save as PDF Report</button>
+            <div class="section-title">Quick Share Summary (Copy for WhatsApp)</div>
+            <pre id="wa-summary-box" style="background: #f1f5f9; border: 1px solid #cbd5e1; border-radius: 10px; padding: 14px 18px; font-family: 'Segoe UI', Arial, sans-serif; font-size: 13px; color: #1e293b; white-space: pre-wrap; margin-bottom: 14px;">{summary_text}</pre>
+            <div style="display: flex; gap: 12px;">
+                <button class="print-btn" style="background: #16a34a;" onclick="copySummary()">📋 Copy Summary for WhatsApp</button>
+                <button class="print-btn" onclick="window.print()">🖨️ Print / Save as PDF Report</button>
+            </div>
         </div>
+        <script>
+            function copySummary() {{
+                const text = document.getElementById('wa-summary-box').innerText;
+                navigator.clipboard.writeText(text).then(() => {{
+                    const btn = event.target;
+                    const orig = btn.innerText;
+                    btn.innerText = '✅ Summary Copied!';
+                    setTimeout(() => btn.innerText = orig, 2000);
+                }});
+            }}
+        </script>
     </body>
     </html>
     """

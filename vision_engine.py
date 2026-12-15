@@ -11,6 +11,8 @@ import time
 import logging
 from typing import List, Dict, Tuple, Optional
 
+from database import SafetyDatabase
+
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("SafeSiteVision")
 
@@ -20,18 +22,12 @@ class VisionEngine:
     head presence validation (never clears empty frames),
     helmet/cap discrimination, and 2-second stabilization hold timer.
     """
-    def __init__(self):
+    def __init__(self, db_path: Optional[str] = None):
         self.hazard_polygons: List[List[Tuple[int, int]]] = []
-        
-        # Daily Statistics Tracker
-        self.daily_stats = {
-            "total_scans": 0,
-            "cleared_count": 0,
-            "violations_count": 0,
-            "spare_ppe_issued": 0,
-            "danger_zone_breaches": 0,
-            "logs": []
-        }
+        self.db = SafetyDatabase(db_path=db_path)
+
+        # Daily Statistics Tracker (restored from SQLite on startup)
+        self.daily_stats = self.db.get_today_stats()
         
         # State Machine Flags
         self.is_halted = False               # True when system is paused and webcam powered off
@@ -48,7 +44,7 @@ class VisionEngine:
         self.current_alert_key = "WAITING"
         self.current_state_text = "👤 WAITING FOR WORKER TO STEP UP..."
         self.last_state_change = time.time()
-        self.worker_id_counter = 1
+        self.worker_id_counter = self.daily_stats["total_scans"] + 1
 
         # Neural Network (ONNX) Engines
         self.onnx_path = os.path.join(os.path.dirname(__file__), "safesite_yolov8n.onnx")
@@ -126,6 +122,52 @@ class VisionEngine:
         self.current_state_text = f"👤 READY FOR WORKER #{self.worker_id_counter}"
         logger.info(f"Kiosk reset for Worker #{self.worker_id_counter}")
 
+    def reset_shift(self):
+        """Clears today's SQLite logs and resets shift counters for a fresh start or new site."""
+        self.db.clear_today_stats()
+        self.daily_stats = {
+            "total_scans": 0,
+            "cleared_count": 0,
+            "violations_count": 0,
+            "spare_ppe_issued": 0,
+            "danger_zone_breaches": 0,
+            "logs": []
+        }
+        self.worker_id_counter = 1
+        self.is_worker_locked = False
+        self.person_first_seen_time = None
+        self.person_last_seen_time = None
+        self.helmet_detected = False
+        self.vest_detected = False
+        self.current_alert_key = "WAITING"
+        self.current_state_text = "👤 WAITING FOR WORKER TO STEP UP..."
+        logger.info("Shift stats and SQLite logs reset for new shift/site.")
+
+    def _record_scan(self, status: str, message: str, spare_issued: int = 0) -> None:
+        """Updates in-memory daily stats and persists the scan to SQLite."""
+        worker_label = f"Worker #{self.worker_id_counter}"
+        now_time = time.strftime("%H:%M:%S")
+        self.daily_stats["total_scans"] += 1
+        if status == "CLEARED":
+            self.daily_stats["cleared_count"] += 1
+        else:
+            self.daily_stats["violations_count"] += 1
+            self.daily_stats["spare_ppe_issued"] += spare_issued
+
+        self.daily_stats["logs"].append({
+            "time": now_time,
+            "worker": worker_label,
+            "status": status,
+            "message": message
+        })
+        self.db.log_scan(
+            worker=worker_label,
+            status=status,
+            spare_issued=spare_issued,
+            message=message,
+            scan_time=now_time,
+        )
+
     def force_clear(self):
         """
         Presenter Secret Hotkey 'C' or '2':
@@ -137,14 +179,7 @@ class VisionEngine:
         self.current_alert_key = "CLEARED"
         self.current_state_text = f"🟢 WORKER #{self.worker_id_counter}: HELMET & VEST VERIFIED — SHIFT CLEARED!"
         self.person_first_seen_time = None
-        self.daily_stats["cleared_count"] += 1
-        self.daily_stats["total_scans"] += 1
-        self.daily_stats["logs"].append({
-            "time": time.strftime("%H:%M:%S"),
-            "worker": f"Worker #{self.worker_id_counter}",
-            "status": "CLEARED",
-            "message": "Shift Cleared (Presenter Override / Verified)"
-        })
+        self._record_scan("CLEARED", "Shift Cleared (Presenter Override / Verified)", spare_issued=0)
         logger.info(f"[OVERRIDE KEY] Worker #{self.worker_id_counter} manually CLEARED.")
 
     def force_missing(self):
@@ -158,15 +193,7 @@ class VisionEngine:
         self.current_alert_key = "ALL_MISSING"
         self.current_state_text = f"🔴 WORKER #{self.worker_id_counter}: SAFETY GEAR MISSING! COLLECT FROM BIN A"
         self.person_first_seen_time = None
-        self.daily_stats["violations_count"] += 1
-        self.daily_stats["spare_ppe_issued"] += 2
-        self.daily_stats["total_scans"] += 1
-        self.daily_stats["logs"].append({
-            "time": time.strftime("%H:%M:%S"),
-            "worker": f"Worker #{self.worker_id_counter}",
-            "status": "ALL_MISSING",
-            "message": "Missing Gear (Presenter Override / Non-compliant)"
-        })
+        self._record_scan("ALL_MISSING", "Missing Gear (Presenter Override / Non-compliant)", spare_issued=2)
         logger.info(f"[OVERRIDE KEY] Worker #{self.worker_id_counter} flagged for MISSING GEAR.")
 
     def detect_ppe_onnx(self, frame: np.ndarray) -> Optional[List[Dict]]:
@@ -626,37 +653,25 @@ class VisionEngine:
                     self.current_alert_key = "CLEARED"
                     self.current_state_text = f"🟢 WORKER #{self.worker_id_counter}: HELMET & VEST VERIFIED — SHIFT CLEARED!"
                     color = (0, 255, 0)
-                    self.is_worker_locked = True
-                    self.daily_stats["cleared_count"] += 1
+                    spare_issued = 0
                 elif helmet_detected and not vest_detected:
                     self.current_alert_key = "VEST_MISSING"
                     self.current_state_text = f"🟠 WORKER #{self.worker_id_counter}: HELMET VERIFIED, BUT VEST MISSING! COLLECT FROM BIN A"
                     color = (0, 165, 255)
-                    self.is_worker_locked = True
-                    self.daily_stats["violations_count"] += 1
-                    self.daily_stats["spare_ppe_issued"] += 1
+                    spare_issued = 1
                 elif not helmet_detected and vest_detected:
                     self.current_alert_key = "HELMET_MISSING"
                     self.current_state_text = f"🔴 WORKER #{self.worker_id_counter}: VEST VERIFIED, BUT HELMET MISSING! COLLECT FROM BIN A"
                     color = (0, 0, 255)
-                    self.is_worker_locked = True
-                    self.daily_stats["violations_count"] += 1
-                    self.daily_stats["spare_ppe_issued"] += 1
+                    spare_issued = 1
                 else:
                     self.current_alert_key = "ALL_MISSING"
                     self.current_state_text = f"🔴 WORKER #{self.worker_id_counter}: HELMET & VEST MISSING! COLLECT FROM BIN A"
                     color = (0, 0, 255)
-                    self.is_worker_locked = True
-                    self.daily_stats["violations_count"] += 1
-                    self.daily_stats["spare_ppe_issued"] += 2
+                    spare_issued = 2
 
-                self.daily_stats["total_scans"] += 1
-                self.daily_stats["logs"].append({
-                    "time": time.strftime("%H:%M:%S"),
-                    "worker": f"Worker #{self.worker_id_counter}",
-                    "status": self.current_alert_key,
-                    "message": self.current_state_text
-                })
+                self.is_worker_locked = True
+                self._record_scan(self.current_alert_key, self.current_state_text, spare_issued=spare_issued)
 
         elif self.person_first_seen_time is not None and self.person_last_seen_time is not None and (now - self.person_last_seen_time < self.grace_period):
             # Grace Window Active: 1-2 frame momentary drop at distance/tilt
