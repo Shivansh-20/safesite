@@ -180,7 +180,10 @@ function fetchStatus() {
             }
 
             if (vestItem && vestStatus) {
-                if (data.vest_detected) {
+                if (data.vest_detected === null || data.vest_detected === undefined) {
+                    vestItem.className = 'pamphlet-item manual';
+                    vestStatus.innerText = '🧪 SEPARATE MODULE / MANUAL CHECK';
+                } else if (data.vest_detected) {
                     vestItem.className = 'pamphlet-item pass';
                     vestStatus.innerText = '🟢 ACCEPTED / EQUIPPED';
                 } else {

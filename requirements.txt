@@ -6,6 +6,5 @@ torch>=2.0.0
 onnx>=1.14.0
 onnxruntime>=1.16.0
 gTTS>=2.3.2
-pygame>=2.5.0
 pillow>=10.0.0
 python-multipart>=0.0.6

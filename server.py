@@ -296,7 +296,9 @@ def get_status():
         "uptime": uptime,
         "playlist": playlist,
         "helmet_detected": vision_engine.helmet_detected,
-        "vest_detected": vision_engine.vest_detected
+        "vest_detected": vision_engine.vest_detected,
+        "vest_module_enabled": vision_engine.vest_module_enabled,
+        "inference_backend": vision_engine.inference_backend
     }
 
 def build_whatsapp_summary(stats: dict, uptime: str) -> str:

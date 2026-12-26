@@ -78,7 +78,7 @@ def apply_safety_vest_overlay(frame, torso_box, vest_type="lime"):
     res = frame.copy()
     x1, y1, x2, y2 = torso_box
     h, w, _ = frame.shape
-    x1, y1 = max(0, x1), max(0, x2)
+    x1, y1 = max(0, x1), max(0, y1)
     x2, y2 = min(w, x2), min(h, y2)
 
     crop = res[y1:y2, x1:x2]

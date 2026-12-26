@@ -1,7 +1,7 @@
 """
 SafeSite AI — Lightweight SQLite Persistence Layer
-Stores daily worker PPE scan counts and audit logs in a local SQLite database
-so compliance history survives server restarts.
+Stores daily worker PPE scan counts, manual override flags, and audit logs
+in a local SQLite database so compliance history survives server restarts.
 """
 
 from contextlib import closing
@@ -37,10 +37,15 @@ class SafetyDatabase:
                     worker TEXT NOT NULL,
                     status TEXT NOT NULL,
                     spare_issued INTEGER NOT NULL DEFAULT 0,
+                    is_override INTEGER NOT NULL DEFAULT 0,
                     message TEXT NOT NULL
                 )
                 """
             )
+            # Backwards-compatible migration for existing databases
+            cols = {row["name"] for row in conn.execute("PRAGMA table_info(scan_logs)").fetchall()}
+            if "is_override" not in cols:
+                conn.execute("ALTER TABLE scan_logs ADD COLUMN is_override INTEGER NOT NULL DEFAULT 0")
             conn.commit()
 
     def log_scan(
@@ -49,6 +54,7 @@ class SafetyDatabase:
         status: str,
         spare_issued: int,
         message: str,
+        is_override: bool = False,
         scan_date: Optional[str] = None,
         scan_time: Optional[str] = None,
     ) -> None:
@@ -58,10 +64,10 @@ class SafetyDatabase:
         with closing(self._connect()) as conn:
             conn.execute(
                 """
-                INSERT INTO scan_logs (scan_date, scan_time, worker, status, spare_issued, message)
-                VALUES (?, ?, ?, ?, ?, ?)
+                INSERT INTO scan_logs (scan_date, scan_time, worker, status, spare_issued, is_override, message)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
                 """,
-                (date_str, time_str, worker, status, int(spare_issued), message),
+                (date_str, time_str, worker, status, int(spare_issued), int(bool(is_override)), message),
             )
             conn.commit()
 
@@ -71,7 +77,7 @@ class SafetyDatabase:
         with closing(self._connect()) as conn:
             rows = conn.execute(
                 """
-                SELECT scan_time, worker, status, spare_issued, message
+                SELECT scan_time, worker, status, spare_issued, is_override, message
                 FROM scan_logs
                 WHERE scan_date = ?
                 ORDER BY id ASC
@@ -83,11 +89,13 @@ class SafetyDatabase:
         cleared_count = sum(1 for r in rows if r["status"] == "CLEARED")
         violations_count = total_scans - cleared_count
         spare_ppe_issued = sum(int(r["spare_issued"]) for r in rows)
+        overrides_count = sum(int(r["is_override"]) for r in rows)
         logs: List[Dict] = [
             {
                 "time": r["scan_time"],
                 "worker": r["worker"],
                 "status": r["status"],
+                "is_override": bool(r["is_override"]),
                 "message": r["message"],
             }
             for r in rows[-50:]
@@ -98,6 +106,7 @@ class SafetyDatabase:
             "cleared_count": cleared_count,
             "violations_count": violations_count,
             "spare_ppe_issued": spare_ppe_issued,
+            "overrides_count": overrides_count,
             "danger_zone_breaches": 0,
             "logs": logs,
         }
